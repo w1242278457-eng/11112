@@ -30,6 +30,9 @@ pub struct Cli {
     #[arg(long, default_value_t = 24)]
     pub font_size: u32,
 
+    #[arg(long)]
+    pub line_spacing: Option<f32>,
+
     #[arg(long, default_value_t = HexColor(Rgba([255, 255, 255, 128])))]
     pub watermark_color: HexColor,
 

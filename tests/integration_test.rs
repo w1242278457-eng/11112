@@ -69,7 +69,7 @@ fn test_add_watermark_logic() -> Result<()> {
     let fonts = load_test_fonts()?;
 
     let default_color = HexColor(Rgba([255, 255, 255, 128]));
-    add_watermark(&mut img, "Test", &fonts, 20, WatermarkPosition::Se, default_color);
+    add_watermark(&mut img, "Test", &fonts, 20, None, WatermarkPosition::Se, default_color);
 
     let watermarked_img_bytes = img.as_bytes().to_vec();
     assert_ne!(
@@ -200,6 +200,7 @@ fn test_watermark_autoscales_down_when_too_large() -> Result<()> {
         "This text is definitely too long",
         &fonts,
         40,
+        None,
         WatermarkPosition::Center,
         HexColor(Rgba([255, 255, 255, 128])),
     );
@@ -275,6 +276,7 @@ fn test_cjk_watermark_support() -> Result<()> {
         "测试 Test 123 テスト", // Mixed Chinese, English, numbers, and Japanese.
         &fonts,
         30,
+        None,
         WatermarkPosition::Center,
         HexColor(Rgba([0, 0, 0, 128])), // Semi-transparent black.
     );

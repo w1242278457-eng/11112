@@ -112,8 +112,8 @@ fn layout_text<'a>(
             (min_x.min(bb.min.x), max_x.max(bb.max.x), min_y.min(bb.min.y), max_y.max(bb.max.y))
         });
 
-    let text_width = if min_x <= max_x { (max_x - min_x) as u32 } else { 0 };
-    let text_height = if min_y <= max_y { (max_y - min_y) as u32 } else { 0 };
+    let text_width = if min_x <= max_x { max_x.saturating_sub(min_x) as u32 } else { 0 };
+    let text_height = if min_y <= max_y { max_y.saturating_sub(min_y) as u32 } else { 0 };
     let final_min_x = if min_x == i32::MAX { 0 } else { min_x };
 
     (glyphs, text_width, text_height, final_min_x)
@@ -251,29 +251,32 @@ pub fn add_watermark(
 
     for (i, (glyphs, line_width, _, x_offset)) in line_data.iter().enumerate() {
         if i > 0 {
-            current_y += (line_height_base * (effective_line_spacing - 1.0)).round() as i32;
+            let line_spacing_adjustment = (line_height_base * (effective_line_spacing - 1.0)).round() as i32;
+            current_y = current_y.saturating_add(line_spacing_adjustment);
         }
 
         let line_x_offset = match position {
             WatermarkPosition::Nw | WatermarkPosition::West | WatermarkPosition::Sw => {
-                base_x as i32 - x_offset
+                (base_x as i32).saturating_sub(*x_offset)
             }
             WatermarkPosition::North | WatermarkPosition::Center | WatermarkPosition::South => {
-                base_x as i32 + (total_width as i32 - *line_width as i32) / 2 - x_offset
+                let adjustment = (total_width as i32).saturating_sub(*line_width as i32) / 2;
+                (base_x as i32).saturating_add(adjustment).saturating_sub(*x_offset)
             }
             WatermarkPosition::Ne | WatermarkPosition::East | WatermarkPosition::Se => {
-                base_x as i32 + (total_width as i32 - *line_width as i32) - x_offset
+                let adjustment = (total_width as i32).saturating_sub(*line_width as i32);
+                (base_x as i32).saturating_add(adjustment).saturating_sub(*x_offset)
             }
         };
 
         for g in glyphs {
             if let Some(bb) = g.pixel_bounding_box() {
-                let bb_x = bb.min.x + line_x_offset;
-                let bb_y = bb.min.y + current_y;
+                let bb_x = bb.min.x.saturating_add(line_x_offset);
+                let bb_y = bb.min.y.saturating_add(current_y);
                 g.draw(|x, y, v| {
                     if v > 0.0 {
-                        let px = bb_x + x as i32;
-                        let py = bb_y + y as i32;
+                        let px = bb_x.saturating_add(x as i32);
+                        let py = bb_y.saturating_add(y as i32);
                         if px >= 0 && py >= 0 && (px as u32) < img_width && (py as u32) < img_height {
                             let mut weighted_color = watermark_color;
                             weighted_color.0[3] = (weighted_color.0[3] as f32 * v) as u8;
@@ -286,7 +289,7 @@ pub fn add_watermark(
             }
         }
 
-        current_y += line_heights[i] as i32;
+        current_y = current_y.saturating_add(line_heights[i] as i32);
     }
 }
 

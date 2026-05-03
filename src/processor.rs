@@ -42,7 +42,7 @@ pub fn process_image(path: &Path, cli: &Cli, fonts: &[Font<'static>]) -> Result<
     }
 
     if let Some(text) = &cli.watermark_text {
-        add_watermark(&mut img, text, fonts, cli.font_size, cli.watermark_position, cli.watermark_color);
+        add_watermark(&mut img, text, fonts, cli.font_size, cli.line_spacing, cli.watermark_position, cli.watermark_color);
     }
 
     let relative_path = path.strip_prefix(&cli.input_dir)?;
@@ -120,12 +120,13 @@ fn layout_text<'a>(
 }
 
 /// Draws a watermark on the image, with auto-scaling for oversized text and precise positioning.
-/// This version supports CJK character fallback.
+/// This version supports CJK character fallback and multi-line watermarks.
 pub fn add_watermark(
     img: &mut DynamicImage,
     text: &str,
     fonts: &[Font<'static>],
     font_size: u32,
+    line_spacing: Option<f32>,
     position: WatermarkPosition,
     color: HexColor,
 ) {
@@ -135,26 +136,103 @@ pub fn add_watermark(
     let (img_width, img_height) = img.dimensions();
     let watermark_color = color.0;
 
-    let mut scale = Scale::uniform(font_size as f32);
-
     let max_drawable_width = img_width.saturating_sub(padding * 2);
     let max_drawable_height = img_height.saturating_sub(padding * 2);
 
-    let (_, text_width, text_height, _) = layout_text(text, scale, fonts);
+    let effective_line_spacing = line_spacing.unwrap_or(1.2);
 
-    if text_width > max_drawable_width || text_height > max_drawable_height {
-        let width_ratio = if text_width > 0 { max_drawable_width as f32 / text_width as f32 } else { 1.0 };
-        let height_ratio = if text_height > 0 { max_drawable_height as f32 / text_height as f32 } else { 1.0 };
+    let lines: Vec<&str> = text.split('\n').collect();
+
+    let mut current_scale = Scale::uniform(font_size as f32);
+    let mut shrink_attempts = 0;
+    const MAX_SHRINKS: u32 = 5;
+    const SHRINK_FACTOR: f32 = 0.9;
+
+    let final_scale = loop {
+        let (total_width, total_height) = calculate_multiline_bounds(
+            &lines,
+            current_scale,
+            fonts,
+            effective_line_spacing,
+        );
+
+        let width_fits = total_width <= max_drawable_width;
+        let height_fits = total_height <= max_drawable_height;
+
+        if width_fits && height_fits {
+            if shrink_attempts > 0 {
+                eprintln!(
+                    "Warning: Watermark text too large, scaled down to {}px (attempt {})",
+                    current_scale.x.round(),
+                    shrink_attempts
+                );
+            }
+            break current_scale;
+        }
+
+        if shrink_attempts >= MAX_SHRINKS {
+            eprintln!(
+                "Error: Watermark text still too large after {} shrink attempts, skipping watermark",
+                MAX_SHRINKS
+            );
+            return;
+        }
+
+        let width_ratio = if total_width > 0 {
+            max_drawable_width as f32 / total_width as f32
+        } else {
+            1.0
+        };
+        let height_ratio = if total_height > 0 {
+            max_drawable_height as f32 / total_height as f32
+        } else {
+            1.0
+        };
         let scale_factor = width_ratio.min(height_ratio);
-        let new_font_size = (font_size as f32 * scale_factor).floor();
-        scale = Scale::uniform(new_font_size.max(1.0));
-    }
+        let current_font_size = current_scale.x;
+        let new_font_size = (current_font_size * scale_factor).max(current_font_size * SHRINK_FACTOR);
 
-    let (glyphs, text_width, text_height, x_offset) = layout_text(text, scale, fonts);
+        shrink_attempts += 1;
+        current_scale = Scale::uniform(new_font_size.max(1.0));
+    };
 
-    let (target_x, target_y) = {
-        let iw = img_width; let ih = img_height;
-        let tw = text_width; let th = text_height;
+    let line_data: Vec<(Vec<PositionedGlyph>, u32, u32, i32)> = lines
+        .iter()
+        .map(|line| layout_text(line, final_scale, fonts))
+        .collect();
+
+    let (total_width, total_height, line_heights) = {
+        let mut tw = 0u32;
+        let mut th = 0u32;
+        let mut lh = Vec::new();
+        let line_height_base = final_scale.y;
+
+        for (i, (_, _, text_height, _)) in line_data.iter().enumerate() {
+            let actual_line_height = if *text_height > 0 {
+                *text_height
+            } else {
+                line_height_base as u32
+            };
+            lh.push(actual_line_height);
+
+            if i > 0 {
+                th += (line_height_base * (effective_line_spacing - 1.0)).round() as u32;
+            }
+            th += actual_line_height;
+
+            let (_, line_width, _, _) = line_data[i];
+            if line_width > tw {
+                tw = line_width;
+            }
+        }
+        (tw, th, lh)
+    };
+
+    let (base_x, base_y) = {
+        let iw = img_width;
+        let ih = img_height;
+        let tw = total_width;
+        let th = total_height;
         match position {
             WatermarkPosition::Nw => (padding, padding),
             WatermarkPosition::North => ((iw.saturating_sub(tw)) / 2, padding),
@@ -168,28 +246,85 @@ pub fn add_watermark(
         }
     };
 
-    let final_x_offset = target_x as i32 - x_offset;
-    let final_y_offset = target_y as i32;
+    let line_height_base = final_scale.y;
+    let mut current_y = base_y as i32;
 
-    for g in &glyphs {
-        if let Some(bb) = g.pixel_bounding_box() {
-            let bb_x = bb.min.x + final_x_offset;
-            let bb_y = bb.min.y + final_y_offset;
-            g.draw(|x, y, v| {
-                if v > 0.0 {
-                    let px = bb_x + x as i32;
-                    let py = bb_y + y as i32;
-                    if px >= 0 && py >= 0 && (px as u32) < img_width && (py as u32) < img_height {
-                        let mut weighted_color = watermark_color;
-                        weighted_color.0[3] = (weighted_color.0[3] as f32 * v) as u8;
-                        let mut background_pixel = img.get_pixel(px as u32, py as u32);
-                        background_pixel.blend(&weighted_color);
-                        img.put_pixel(px as u32, py as u32, background_pixel);
+    for (i, (glyphs, line_width, _, x_offset)) in line_data.iter().enumerate() {
+        if i > 0 {
+            current_y += (line_height_base * (effective_line_spacing - 1.0)).round() as i32;
+        }
+
+        let line_x_offset = match position {
+            WatermarkPosition::Nw | WatermarkPosition::West | WatermarkPosition::Sw => {
+                base_x as i32 - x_offset
+            }
+            WatermarkPosition::North | WatermarkPosition::Center | WatermarkPosition::South => {
+                base_x as i32 + (total_width as i32 - *line_width as i32) / 2 - x_offset
+            }
+            WatermarkPosition::Ne | WatermarkPosition::East | WatermarkPosition::Se => {
+                base_x as i32 + (total_width as i32 - *line_width as i32) - x_offset
+            }
+        };
+
+        for g in glyphs {
+            if let Some(bb) = g.pixel_bounding_box() {
+                let bb_x = bb.min.x + line_x_offset;
+                let bb_y = bb.min.y + current_y;
+                g.draw(|x, y, v| {
+                    if v > 0.0 {
+                        let px = bb_x + x as i32;
+                        let py = bb_y + y as i32;
+                        if px >= 0 && py >= 0 && (px as u32) < img_width && (py as u32) < img_height {
+                            let mut weighted_color = watermark_color;
+                            weighted_color.0[3] = (weighted_color.0[3] as f32 * v) as u8;
+                            let mut background_pixel = img.get_pixel(px as u32, py as u32);
+                            background_pixel.blend(&weighted_color);
+                            img.put_pixel(px as u32, py as u32, background_pixel);
+                        }
                     }
-                }
-            });
+                });
+            }
+        }
+
+        current_y += line_heights[i] as i32;
+    }
+}
+
+/// Calculates the total bounding box for multi-line text.
+/// Returns (total_width, total_height)
+fn calculate_multiline_bounds(
+    lines: &[&str],
+    scale: Scale,
+    fonts: &[Font<'static>],
+    line_spacing: f32,
+) -> (u32, u32) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+
+    let mut max_width = 0u32;
+    let mut total_height = 0u32;
+    let line_height_base = scale.y;
+
+    for (i, line) in lines.iter().enumerate() {
+        let (_, line_width, text_height, _) = layout_text(line, scale, fonts);
+        let actual_line_height = if text_height > 0 {
+            text_height
+        } else {
+            line_height_base as u32
+        };
+
+        if i > 0 {
+            total_height += (line_height_base * (line_spacing - 1.0)).round() as u32;
+        }
+        total_height += actual_line_height;
+
+        if line_width > max_width {
+            max_width = line_width;
         }
     }
+
+    (max_width, total_height)
 }
 
 /// Saves an image using the specified format and quality, encapsulating detailed encoding logic.
